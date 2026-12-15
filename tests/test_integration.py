@@ -132,6 +132,11 @@ class _MockOuroborosState:
         self.settings: Dict[str, Any] = {"OUROBOROS_MODEL": "openai-compatible::deepseek/deepseek-v4.1-flash"}
         self.tasks: List[Dict[str, Any]] = []
         self.settings_updates: List[Dict[str, Any]] = []
+        self.main_chat_choice: Dict[str, Any] = {"kind": "main"}
+        self.chat_model_calls: List[Dict[str, Any]] = []
+        self.task_model_calls: List[tuple[str, Dict[str, Any]]] = []
+        self.task_records: Dict[str, Dict[str, Any]] = {}
+        self.forced_project_lead: Optional[Dict[str, Any]] = None
 
 
 def _make_mock_ouroboros_handler(state: _MockOuroborosState):
@@ -162,14 +167,15 @@ def _make_mock_ouroboros_handler(state: _MockOuroborosState):
                 return
             if self.path.startswith("/api/tasks/"):
                 task_id = self.path.split("/")[3]
-                self._send_json(
-                    200,
+                record = state.task_records.get(
+                    task_id,
                     {
                         "task_id": task_id,
                         "status": "completed",
                         "result": f"Mock completed for task {len(state.tasks)}",
                     },
                 )
+                self._send_json(200, record)
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -180,10 +186,62 @@ def _make_mock_ouroboros_handler(state: _MockOuroborosState):
                 state.settings.update(body)
                 self._send_json(200, state.settings)
                 return
+            if self.path == "/api/owner/chat-model":
+                if body.get("scope") != "main_chat" or body.get("kind") not in {"main", "model"}:
+                    self._send_json(400, {"error": "invalid chat-model request"})
+                    return
+                state.chat_model_calls.append(body)
+                prev = dict(state.main_chat_choice)
+                if body["kind"] == "main":
+                    state.main_chat_choice = {"kind": "main"}
+                else:
+                    state.main_chat_choice = {
+                        "kind": "model",
+                        "model": str(body["model"]),
+                        "use_local": bool(body.get("use_local", False)),
+                    }
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "project_id": "",
+                        "model_choice": dict(state.main_chat_choice),
+                        "previous_model_choice": prev,
+                    },
+                )
+                return
             if self.path == "/api/tasks":
                 state.tasks.append(body)
                 tid = f"task-{len(state.tasks)}"
+                if state.forced_project_lead is not None:
+                    lead = dict(state.forced_project_lead)
+                elif state.main_chat_choice.get("kind") == "model":
+                    lead = {
+                        "source": "room",
+                        "model": state.main_chat_choice["model"],
+                        "use_local": bool(state.main_chat_choice.get("use_local", False)),
+                    }
+                else:
+                    lead = {"source": "main"}
+                state.task_records[tid] = {
+                    "task_id": tid,
+                    "status": "completed",
+                    "result": f"Mock completed for task {len(state.tasks)}",
+                    "metadata": {"lead": lead},
+                }
                 self._send_json(200, {"task_id": tid})
+                return
+            parts = self.path.strip("/").split("/")
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "tasks" and parts[3] == "model":
+                tid = parts[2]
+                state.task_model_calls.append((tid, body))
+                if tid in state.task_records:
+                    state.task_records[tid]["metadata"]["lead"] = {
+                        "source": "owner",
+                        "model": str(body["model"]),
+                        "use_local": bool(body.get("use_local", False)),
+                    }
+                self._send_json(200, {"ok": True, "task_id": tid, "applied": "at_start"})
                 return
             if self.path.endswith("/events"):
                 events = [
@@ -349,7 +407,7 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
             )
             self.assertEqual(opt2["result"]["configOptions"][1]["currentValue"], "high")
 
-            # Prompt 1: verify settings switch + SSE updates + response
+            # Prompt 1: verify per-task pinned model (without mutating global OUROBOROS_MODEL) + SSE updates
             prompt_resp, notes = self._rpc(
                 proc,
                 7,
@@ -357,7 +415,13 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": "Inspect README"}]},
             )
             self.assertEqual(prompt_resp["result"]["stopReason"], "end_turn")
-            self.assertEqual(self.mock_state.settings["OUROBOROS_MODEL"], "openai-compatible::deepseek/deepseek-v4-pro")
+            self.assertEqual(self.mock_state.settings["OUROBOROS_MODEL"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(self.mock_state.settings_updates, [])
+            self.assertEqual(
+                self.mock_state.task_records["task-1"]["metadata"]["lead"],
+                {"source": "room", "model": "openai-compatible::deepseek/deepseek-v4-pro", "use_local": False},
+            )
+            self.assertEqual(self.mock_state.main_chat_choice, {"kind": "main"})
             self.assertEqual(self.mock_state.tasks[0]["reasoning_effort"], "high")
             updates = [n["params"]["update"] for n in notes]
             update_types = [u["sessionUpdate"] for u in updates]
@@ -517,6 +581,87 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 {"sessionId": legacy_id, "prompt": [{"type": "text", "text": "After close"}]},
             )
             self.assertEqual(after_close["error"]["code"], -32602)
+        finally:
+            self._stop_acp(proc)
+
+    def test_acp_per_session_model_isolation_across_sessions(self) -> None:
+        self.mock_state.main_chat_choice = {
+            "kind": "model",
+            "model": "openai-compatible::gpt-6.3-astra",
+            "use_local": False,
+        }
+        proc_a = self._spawn_acp()
+        proc_b = self._spawn_acp()
+        try:
+            self._rpc(proc_a, 1, "initialize", {"protocolVersion": 1})
+            self._rpc(proc_b, 1, "initialize", {"protocolVersion": 1})
+
+            sess_a, _ = self._rpc(proc_a, 2, "session/new", {"cwd": str(self.tmpdir.name)})
+            sid_a = sess_a["result"]["sessionId"]
+            sess_b, _ = self._rpc(proc_b, 2, "session/new", {"cwd": str(self.tmpdir.name)})
+            sid_b = sess_b["result"]["sessionId"]
+
+            self._rpc(
+                proc_b,
+                3,
+                "session/set_config_option",
+                {"sessionId": sid_b, "configId": "model", "value": "deepseek/deepseek-v4-pro"},
+            )
+
+            resp1, _ = self._rpc(proc_a, 3, "session/prompt", {"sessionId": sid_a, "prompt": [{"type": "text", "text": "From A1"}]})
+            self.assertEqual(resp1["result"]["stopReason"], "end_turn")
+            resp2, _ = self._rpc(proc_b, 4, "session/prompt", {"sessionId": sid_b, "prompt": [{"type": "text", "text": "From B1"}]})
+            self.assertEqual(resp2["result"]["stopReason"], "end_turn")
+            resp3, _ = self._rpc(proc_a, 4, "session/prompt", {"sessionId": sid_a, "prompt": [{"type": "text", "text": "From A2"}]})
+            self.assertEqual(resp3["result"]["stopReason"], "end_turn")
+
+            self.assertEqual(self.mock_state.settings_updates, [])
+            self.assertEqual(self.mock_state.settings["OUROBOROS_MODEL"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(self.mock_state.task_records["task-1"]["metadata"]["lead"]["model"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(self.mock_state.task_records["task-2"]["metadata"]["lead"]["model"], "openai-compatible::deepseek/deepseek-v4-pro")
+            self.assertEqual(self.mock_state.task_records["task-3"]["metadata"]["lead"]["model"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(
+                self.mock_state.main_chat_choice,
+                {"kind": "model", "model": "openai-compatible::gpt-6.3-astra", "use_local": False},
+            )
+            self.assertEqual(self.mock_state.task_model_calls, [])
+        finally:
+            self._stop_acp(proc_a)
+            self._stop_acp(proc_b)
+
+    def test_acp_task_model_fallback_when_project_overrides_lead(self) -> None:
+        self.mock_state.forced_project_lead = {
+            "source": "room",
+            "model": "openai-compatible::gpt-6.3-astra",
+            "use_local": False,
+        }
+        proc = self._spawn_acp()
+        try:
+            self._rpc(proc, 1, "initialize", {"protocolVersion": 1})
+            sess_resp, _ = self._rpc(proc, 2, "session/new", {"cwd": str(self.tmpdir.name)})
+            sid = sess_resp["result"]["sessionId"]
+            self._rpc(
+                proc,
+                3,
+                "session/set_config_option",
+                {"sessionId": sid, "configId": "model", "value": "deepseek/deepseek-v4-pro"},
+            )
+            prompt_resp, _ = self._rpc(
+                proc,
+                4,
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": "Project override"}]})
+            self.assertEqual(prompt_resp["result"]["stopReason"], "end_turn")
+            self.assertEqual(self.mock_state.settings_updates, [])
+            self.assertEqual(len(self.mock_state.task_model_calls), 1)
+            tid, body = self.mock_state.task_model_calls[0]
+            self.assertEqual(tid, "task-1")
+            self.assertEqual(body["action"], "set")
+            self.assertEqual(body["model"], "openai-compatible::deepseek/deepseek-v4-pro")
+            self.assertEqual(
+                self.mock_state.task_records["task-1"]["metadata"]["lead"]["model"],
+                "openai-compatible::deepseek/deepseek-v4-pro",
+            )
         finally:
             self._stop_acp(proc)
 

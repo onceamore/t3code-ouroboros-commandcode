@@ -773,44 +773,134 @@ def _watch_and_emit(session: SessionState, base_url: str, task_id: str) -> Dict[
     return _http_json(base_url, "GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=15.0)
 
 
+def _post_main_chat_model(base_url: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    deadline = time.monotonic() + 10.0
+    while True:
+        try:
+            return _http_json(base_url, "POST", "/api/owner/chat-model", body, timeout=15.0)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            retryable = "http 503" in msg and any(
+                token in msg for token in ("settings_locked", "settings_busy", "still starting", "migrating")
+            )
+            if retryable and time.monotonic() < deadline:
+                time.sleep(0.3)
+                continue
+            raise
+
+
+def _restore_main_chat_model(base_url: str, previous_choice: Any) -> None:
+    if (
+        isinstance(previous_choice, dict)
+        and previous_choice.get("kind") == "model"
+        and previous_choice.get("model")
+    ):
+        restore_body: Dict[str, Any] = {
+            "scope": "main_chat",
+            "kind": "model",
+            "model": str(previous_choice["model"]),
+            "use_local": bool(previous_choice.get("use_local", False)),
+        }
+    else:
+        restore_body = {"scope": "main_chat", "kind": "main"}
+    try:
+        _post_main_chat_model(base_url, restore_body)
+    except Exception as exc:
+        log.warning("Failed restoring Ouroboros main_chat model choice: %s", exc)
+
+
+def _ensure_task_model_pinned(base_url: str, task_id: str, target_model: str) -> None:
+    quoted_id = urllib.parse.quote(task_id)
+    info = _http_json(base_url, "GET", f"/api/tasks/{quoted_id}", timeout=10.0)
+    metadata = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+    lead = metadata.get("lead")
+    if (
+        isinstance(lead, dict)
+        and lead.get("source") != "main"
+        and str(lead.get("model") or "").strip() == target_model
+    ):
+        return
+    try:
+        _http_json(
+            base_url,
+            "POST",
+            f"/api/tasks/{quoted_id}/model",
+            {
+                "request_id": f"acp-{task_id}-{uuid.uuid4().hex[:8]}",
+                "action": "set",
+                "model": target_model,
+                "use_local": False,
+            },
+            timeout=15.0,
+        )
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if "http 404" in msg or "task_not_live" in msg:
+            log.warning("Skipped follow-up model pin for already-settled task %s: %s", task_id, exc)
+            return
+        raise
+
+
 def _submit_task_locked(session: SessionState, base_url: str, prompt_text: str) -> str:
+    with session.lock:
+        model_id = session.model_id
+        effort = session.effort
+        cwd = session.cwd
+
+    target_model = f"openai-compatible::{model_id}" if model_id and model_id != "default" else ""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with open(SUBMIT_LOCK_PATH, "w", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            target_model = f"openai-compatible::{session.model_id}" if session.model_id != "default" else ""
-            if target_model:
-                current_settings = _http_json(base_url, "GET", "/api/settings", timeout=10.0)
-                if str(current_settings.get("OUROBOROS_MODEL") or "").strip() != target_model:
-                    _http_json(base_url, "POST", "/api/settings", {"OUROBOROS_MODEL": target_model}, timeout=15.0)
+            previous_choice: Any = None
+            chat_model_updated = False
+            try:
+                if target_model:
+                    chat_resp = _post_main_chat_model(
+                        base_url,
+                        {
+                            "scope": "main_chat",
+                            "kind": "model",
+                            "model": target_model,
+                            "use_local": False,
+                        },
+                    )
+                    previous_choice = chat_resp.get("previous_model_choice")
+                    chat_model_updated = True
 
-            body: Dict[str, Any] = {
-                "description": prompt_text,
-                "workspace_root": session.cwd,
-                "workspace_mode": "external",
-                "memory_mode": "forked",
-                "reasoning_effort": session.effort,
-                "actor_id": "t3-acp",
-                "source": "cli",
-            }
-            created: Optional[Dict[str, Any]] = None
-            deadline = time.monotonic() + 30.0
-            while True:
-                try:
-                    created = _http_json(base_url, "POST", "/api/tasks", body, timeout=20.0)
-                    break
-                except RuntimeError as exc:
-                    msg = str(exc).lower()
-                    if "http 503" in msg and ("still starting" in msg or "migrating" in msg) and time.monotonic() < deadline:
-                        time.sleep(1.0)
-                        continue
-                    raise
-            task_id = str((created or {}).get("task_id") or "")
-            if not task_id:
-                raise RuntimeError(f"POST /api/tasks did not return task_id: {created}")
-            return task_id
+                body: Dict[str, Any] = {
+                    "description": prompt_text,
+                    "workspace_root": cwd,
+                    "workspace_mode": "external",
+                    "memory_mode": "forked",
+                    "reasoning_effort": effort,
+                    "actor_id": "t3-acp",
+                    "source": "cli",
+                }
+                created: Optional[Dict[str, Any]] = None
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        created = _http_json(base_url, "POST", "/api/tasks", body, timeout=20.0)
+                        break
+                    except RuntimeError as exc:
+                        msg = str(exc).lower()
+                        if "http 503" in msg and ("still starting" in msg or "migrating" in msg) and time.monotonic() < deadline:
+                            time.sleep(1.0)
+                            continue
+                        raise
+                task_id = str((created or {}).get("task_id") or "")
+                if not task_id:
+                    raise RuntimeError(f"POST /api/tasks did not return task_id: {created}")
+            finally:
+                if chat_model_updated:
+                    _restore_main_chat_model(base_url, previous_choice)
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    if target_model:
+        _ensure_task_model_pinned(base_url, task_id, target_model)
+    return task_id
 
 
 def _run_prompt(req_id: Any, session: SessionState, params: Dict[str, Any]) -> None:

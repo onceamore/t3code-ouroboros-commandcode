@@ -24,7 +24,7 @@ T3 Code
    - Ouroboros exposes an HTTP + SSE task API (`/api/tasks`, `/api/tasks/{id}/events`), whereas T3 Code orchestrates external coding agents over **ACP v1 stdio**.
    - `ouroboros-acp` translates ACP methods (`initialize`, `authenticate`, `session/new`, `session/load`, `session/resume`, `session/close`, `session/set_model`, `session/set_config_option`, `session/prompt`, `session/cancel`) directly into Ouroboros tasks and streams tool/progress events back over stdio.
    - Session state (cwd, selected model/effort, recent conversation history) is persisted per ACP session under `$OUROBOROS_DATA_DIR/state/acp_sessions/<sessionId>.json`, so reopening a T3 Code thread after a bridge/T3 restart resumes the same session through `session/load` (or `session/resume`) instead of failing with `ACP agent does not advertise session/load or session/resume support`.
-   - It waits for `boot.tasks_ready` (not just `dialogue_ready`), retries transient `HTTP 503` boot windows, and serializes `OUROBOROS_MODEL` switches with `fcntl.flock` so concurrent prompts never stomp each other's model selection.
+   - It waits for `boot.tasks_ready` (not just `dialogue_ready`), retries transient `HTTP 503` boot windows, and pins each task's model individually via `/api/owner/chat-model` (restored immediately under `fcntl.flock`) plus `/api/tasks/{id}/model` fallback instead of mutating global `OUROBOROS_MODEL`, so concurrent T3 Code chats never hijack each other's models.
    - It automatically excludes `anthropic/*` and `claude-*` model IDs returned by `/provider/v1/models`, because Command Code's `/provider/v1/chat/completions` endpoint rejects Anthropic Messages-only models while Ouroboros's `anthropic` driver targets `api.anthropic.com` directly.
 2. **Command Code Limits ↔ T3 Code (`bin/commandcode-quota-server`)**
    - Reads your Command Code key from `$OUROBOROS_DATA_DIR/settings.json` (or `COMMAND_CODE_API_KEY`) and exposes `GET http://127.0.0.1:8768/quota` in T3 Code's `HttpQuotaResponse` (`version: 1`) format.
@@ -63,7 +63,7 @@ Useful installer flags:
 
 Reference templates live in [`templates/`](templates/):
 
-- [`templates/ouroboros-settings.example.json`](templates/ouroboros-settings.example.json) — Ouroboros runtime settings. Note that `OUROBOROS_MODEL_LIGHT` and `OUROBOROS_MODEL_SAFETY` are explicitly pinned to `openai-compatible::...` models so supervisor safety checks never hit an unconfigured provider when switching main models via `/api/settings`.
+- [`templates/ouroboros-settings.example.json`](templates/ouroboros-settings.example.json) — Ouroboros runtime settings. Note that `OUROBOROS_MODEL_LIGHT` and `OUROBOROS_MODEL_SAFETY` are explicitly pinned to `openai-compatible::...` models so supervisor safety checks never hit an unconfigured provider regardless of the model selected in T3 Code.
 - [`templates/t3-settings.snippet.json`](templates/t3-settings.snippet.json) — Snippet for `$HOME/.t3/userdata/settings.json` (`providerInstances.ouroboros` + `usageLimitSources.commandcode`). Update `commandPath` to an absolute path.
 - [`templates/com.ouroboros.commandcode-quota.plist.tmpl`](templates/com.ouroboros.commandcode-quota.plist.tmpl) — macOS `launchd` LaunchAgent template (`$HOME/Library/LaunchAgents/`).
 - [`templates/commandcode-quota.service.tmpl`](templates/commandcode-quota.service.tmpl) — Linux `systemd --user` service template (`~/.config/systemd/user/`).
