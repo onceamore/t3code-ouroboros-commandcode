@@ -53,7 +53,7 @@ Useful installer flags:
 | `--app-root PATH` | `$HOME/Ouroboros` | Installation root (`repo/`, `.venv/`, `bin/`, `data/`) |
 | `--t3-settings PATH` | `$HOME/.t3/userdata/settings.json` | T3 Code settings file to patch (backed up before editing) |
 | `--api-key KEY` | `$COMMAND_CODE_API_KEY` or prompt | Command Code API key stored with `0600` permissions |
-| `--model MODEL` | `openai/gpt-5.3-codex` | Default model written to Ouroboros `settings.json` |
+| `--model MODEL` | `deepseek/deepseek-v4.1-flash` | Default model written to Ouroboros `settings.json` |
 | `--quota-port PORT` | `8768` | Loopback port for `commandcode-quota-server` |
 | `--skip-service` | off | Skip LaunchAgent (macOS) / systemd user unit (Linux) |
 | `--skip-t3-patch` | off | Leave T3 Code `settings.json` untouched |
@@ -96,6 +96,14 @@ All scripts honor environment overrides without requiring code edits:
     | ~/Ouroboros/bin/ouroboros-acp
   ```
 - **Model switching errors (`SupervisorOwnerRefusal`):** Ensure `OUROBOROS_MODEL_LIGHT` and `OUROBOROS_MODEL_SAFETY` in `$OUROBOROS_DATA_DIR/settings.json` use valid `openai-compatible::...` Command Code models rather than unconfigured providers.
+- **Safety Supervisor `400: Model ... is not supported on this endpoint` (or shell commands blocked):**
+  - Check `$OUROBOROS_DATA_DIR/settings.json`: `OUROBOROS_SAFETY_MODE` must be one of `"full"`, `"light"`, or `"off"` (recommended: `"light"` — an invalid value like `"guarded"` silently falls back to `"full"`, invoking an LLM safety check on every shell command).
+  - Verify model IDs exist in Command Code's `/provider/v1/models` catalog (e.g. `openai-compatible::deepseek/deepseek-v4.1-flash`, or unprefixed GPT IDs like `openai-compatible::gpt-6.3-astra` / `openai-compatible::gpt-5.3-codex`, **not** `openai/gpt-5.3-codex`).
+  - After updating `settings.json` (or re-running `./install.sh --skip-service --skip-t3-patch`), restart the Ouroboros daemon so disk-authored safety settings reload:
+    ```bash
+    pkill -f "ouroboros\.cli server" || true
+    ```
+    (`ouroboros-acp` automatically spawns a fresh daemon on the next prompt.)
 
 ## Running Offline Tests
 

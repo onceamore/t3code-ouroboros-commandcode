@@ -46,17 +46,18 @@ EFFORT_OPTIONS: Tuple[Tuple[str, str, str], ...] = (
 )
 
 _PRIORITY_MODELS: Tuple[str, ...] = (
-    "openai/gpt-5.3-codex",
-    "openai/gpt-5.2-codex",
-    "openai/gpt-5.4",
-    "openai/gpt-5.1-codex",
-    "google/gemini-2.5-pro",
-    "google/gemini-3.1-pro-preview",
-    "deepseek/deepseek-chat",
-    "deepseek/deepseek-reasoner",
-    "qwen/qwen3-coder",
-    "moonshotai/kimi-k2.5",
-    "zai/glm-4.7",
+    "deepseek/deepseek-v4-pro",
+    "deepseek/deepseek-v4.1-flash",
+    "moonshotai/Kimi-K3.1-Pro",
+    "moonshotai/Kimi-K2.7-Code",
+    "zai-org/GLM-5.4",
+    "Qwen/Qwen4-Max",
+    "minimax/minimax-m4",
+    "gpt-6.3-astra",
+    "gpt-6-luna",
+    "google/gemini-4-carbon",
+    "google/gemini-4-neon",
+    "xai/grok-4.7",
 )
 
 log = logging.getLogger("ouroboros-acp")
@@ -377,36 +378,42 @@ def _http_json(
         raise RuntimeError(f"HTTP {exc.code} on {method} {path}: {detail or exc.reason}") from exc
 
 
-def _is_server_tasks_ready(base_url: str) -> Tuple[bool, bool]:
-    """Return (reachable, tasks_ready)."""
-    try:
-        boot = _http_json(base_url, "GET", "/api/boot", timeout=3.0)
-        if "tasks_ready" in boot:
-            return True, bool(boot.get("tasks_ready"))
-        return True, True
-    except RuntimeError as exc:
-        if "HTTP 404" in str(exc):
-            try:
-                _http_json(base_url, "GET", "/api/health", timeout=3.0)
-                return True, True
-            except Exception:
-                return False, False
-        return False, False
-    except Exception:
-        return False, False
+def _server_tasks_ready(health: Any) -> bool:
+    if not isinstance(health, dict):
+        return False
+    boot = health.get("boot")
+    if not isinstance(boot, dict):
+        return True
+    if boot.get("phase") == "failed":
+        raise RuntimeError(f"Ouroboros server failed to boot: {boot.get('error') or 'unknown'}")
+    return boot.get("tasks_ready") is True
 
 
 def _ensure_server() -> str:
     base_url = _base_url()
-    reachable, ready = _is_server_tasks_ready(base_url)
-    if reachable and ready:
-        return base_url
+    reachable = False
+    try:
+        health = _http_json(base_url, "GET", "/api/health", timeout=2.5)
+        reachable = True
+        if _server_tasks_ready(health):
+            return base_url
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
 
     with _SERVER_START_LOCK:
         base_url = _base_url()
-        reachable, ready = _is_server_tasks_ready(base_url)
-        if reachable and ready:
-            return base_url
+        reachable = False
+        try:
+            health = _http_json(base_url, "GET", "/api/health", timeout=2.5)
+            reachable = True
+            if _server_tasks_ready(health):
+                return base_url
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
 
         if not reachable:
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -419,13 +426,14 @@ def _ensure_server() -> str:
             log_handle = open(DAEMON_LOG_PATH, "a", encoding="utf-8")
             try:
                 subprocess.Popen(
-                    [py_bin, "-m", "ouroboros.cli", "server"],
+                    [py_bin, "-m", "ouroboros.cli", "server", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
                     cwd=str(REPO_DIR) if REPO_DIR.exists() else None,
                     env=env,
                     stdin=subprocess.DEVNULL,
                     stdout=log_handle,
                     stderr=log_handle,
                     start_new_session=True,
+                    close_fds=True,
                 )
             finally:
                 log_handle.close()
@@ -433,10 +441,15 @@ def _ensure_server() -> str:
         deadline = time.monotonic() + SERVER_BOOT_TIMEOUT_SEC
         while time.monotonic() < deadline:
             base_url = _base_url()
-            reachable, ready = _is_server_tasks_ready(base_url)
-            if reachable and ready:
-                return base_url
-            time.sleep(1.0)
+            try:
+                health = _http_json(base_url, "GET", "/api/health", timeout=2.0)
+                if _server_tasks_ready(health):
+                    return base_url
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            time.sleep(0.5)
 
         raise RuntimeError(f"Ouroboros server did not become ready within {int(SERVER_BOOT_TIMEOUT_SEC)}s")
 
@@ -489,6 +502,21 @@ def _with_history(history: List[Tuple[str, str]], raw_prompt: str) -> str:
     lines.append("")
     lines.append(f"Current user request:\n{raw_prompt}")
     return "\n".join(lines)
+
+
+def _map_tool_kind(tool_name: str) -> str:
+    t = tool_name.lower()
+    if any(k in t for k in ("read", "list", "view", "cat", "inspect")):
+        return "read"
+    if any(k in t for k in ("write", "edit", "patch", "replace", "commit", "mkdir", "delete")):
+        return "edit"
+    if any(k in t for k in ("shell", "exec", "bash", "run_", "script", "terminal", "command")):
+        return "execute"
+    if any(k in t for k in ("search", "query", "grep", "glob", "recall", "web")):
+        return "search"
+    if any(k in t for k in ("think", "plan", "review")):
+        return "think"
+    return "other"
 
 
 def _tool_title(tool_name: str, args: Any) -> str:
@@ -548,51 +576,8 @@ def _emit_sse_event(
     etype = str(ev.get("type") or ev.get("event_type") or "")
     data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
 
-    if etype in {"tool_start", "tool_call"}:
-        call_id = str(data.get("call_id") or data.get("tool_call_id") or data.get("id") or uuid.uuid4().hex[:12])
-        tool_name = str(data.get("tool_name") or data.get("name") or "tool")
-        args = data.get("arguments") or data.get("args") or {}
-        started_tools.add(call_id)
-        _notify_update(
-            session.session_id,
-            {
-                "sessionUpdate": "tool_call",
-                "toolCallId": call_id,
-                "title": _tool_title(tool_name, args),
-                "status": "in_progress",
-            },
-        )
-        return
-
-    if etype in {"tool_end", "tool_result"}:
-        call_id = str(data.get("call_id") or data.get("tool_call_id") or data.get("id") or "")
-        if not call_id:
-            return
-        if call_id not in started_tools:
-            tool_name = str(data.get("tool_name") or data.get("name") or "tool")
-            started_tools.add(call_id)
-            _notify_update(
-                session.session_id,
-                {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": call_id,
-                    "title": tool_name,
-                    "status": "in_progress",
-                },
-            )
-        is_error = bool(data.get("is_error") or data.get("error"))
-        _notify_update(
-            session.session_id,
-            {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": call_id,
-                "status": "failed" if is_error else "completed",
-            },
-        )
-        return
-
-    if etype in {"thought", "thinking", "agent_thought_chunk", "llm_thought", "progress"}:
-        text = str(data.get("text") or data.get("message") or data.get("content") or "").strip()
+    if etype in {"progress", "thought", "thinking", "agent_thought_chunk", "llm_thought"}:
+        text = str(data.get("content") or data.get("text") or data.get("message") or "").strip()
         if text:
             _notify_update(
                 session.session_id,
@@ -601,6 +586,55 @@ def _emit_sse_event(
                     "content": {"type": "text", "text": text + "\n"},
                 },
             )
+        return
+
+    if etype in {"tool_call_started", "tool_start"}:
+        tool_name = str(data.get("tool") or data.get("tool_name") or data.get("name") or "tool")
+        tc_id = str(data.get("invocation_id") or data.get("tool_call_id") or data.get("call_id") or data.get("id") or uuid.uuid4().hex)
+        args = data.get("args") if "args" in data else data.get("arguments")
+        started_tools.add(tc_id)
+        upd: Dict[str, Any] = {
+            "sessionUpdate": "tool_call",
+            "toolCallId": tc_id,
+            "title": _tool_title(tool_name, args),
+            "kind": _map_tool_kind(tool_name),
+            "status": "in_progress",
+        }
+        if isinstance(args, dict):
+            upd["rawInput"] = args
+        _notify_update(session.session_id, upd)
+        return
+
+    if etype in {"tool_call", "tool_end", "tool_result"}:
+        tool_name = str(data.get("tool") or data.get("tool_name") or data.get("name") or "tool")
+        tc_id = str(data.get("invocation_id") or data.get("tool_call_id") or data.get("call_id") or data.get("id") or uuid.uuid4().hex)
+        args = data.get("args") if "args" in data else data.get("arguments")
+        if tc_id not in started_tools:
+            started_tools.add(tc_id)
+            start_upd: Dict[str, Any] = {
+                "sessionUpdate": "tool_call",
+                "toolCallId": tc_id,
+                "title": _tool_title(tool_name, args),
+                "kind": _map_tool_kind(tool_name),
+                "status": "in_progress",
+            }
+            if isinstance(args, dict):
+                start_upd["rawInput"] = args
+            _notify_update(session.session_id, start_upd)
+        is_err = bool(data.get("is_error") or data.get("error")) or str(data.get("status") or "").lower() in {
+            "error",
+            "host_error",
+            "interrupted",
+        }
+        upd = {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": tc_id,
+            "status": "failed" if is_err else "completed",
+        }
+        preview = data.get("result_preview")
+        if preview is not None:
+            upd["rawOutput"] = preview
+        _notify_update(session.session_id, upd)
 
 
 def _watch_and_emit(session: SessionState, base_url: str, task_id: str) -> Dict[str, Any]:
@@ -625,16 +659,20 @@ def _watch_and_emit(session: SessionState, base_url: str, task_id: str) -> Dict[
             next_cursor = ev.get("cursor")
             if isinstance(next_cursor, dict):
                 cursor = next_cursor
-            eid = str(ev.get("id") or ev.get("event_id") or ev.get("seq") or json.dumps(ev, sort_keys=True))
-            if eid in seen:
-                continue
-            seen[eid] = None
-            if len(seen) > 2000:
-                seen.popitem(last=False)
-
-            _emit_sse_event(session, ev, started_tools)
-
             etype = str(ev.get("type") or ev.get("event_type") or "")
+            if etype == "error":
+                raise RuntimeError(str(ev.get("error") or "task stream failed"))
+            identity = str(ev.get("event_id") or ev.get("id") or "")
+            duplicate = bool(identity) and identity in seen
+            if identity:
+                seen[identity] = None
+                seen.move_to_end(identity)
+                if len(seen) > 4096:
+                    seen.popitem(last=False)
+
+            if not duplicate:
+                _emit_sse_event(session, ev, started_tools)
+
             data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
             if etype == "task_result" and _is_terminal_result(data):
                 final = True

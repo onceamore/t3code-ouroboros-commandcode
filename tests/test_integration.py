@@ -55,10 +55,81 @@ class TemplatesAndScriptsTest(unittest.TestCase):
             self.assertIn(key, ob_settings)
             self.assertTrue(str(ob_settings[key]).startswith(("https://", "YOUR_", "openai-compatible::")))
 
+        self.assertIn(ob_settings["OUROBOROS_SAFETY_MODE"], {"full", "light", "off"})
+        self.assertIn(ob_settings["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"], {"full", "light", "off"})
+        self.assertIsInstance(ob_settings["OUROBOROS_MODEL_FALLBACKS"], str)
+        self.assertIsInstance(ob_settings["OUROBOROS_POST_TASK_EVOLUTION"], str)
+        self.assertEqual(ob_settings["OUROBOROS_WEBSEARCH_BACKEND"], "ddgs")
+        self.assertEqual(ob_settings["OUROBOROS_RUNTIME_MODE"], "advanced")
+        for field in (
+            "OUROBOROS_MODEL",
+            "OUROBOROS_MODEL_LIGHT",
+            "OUROBOROS_MODEL_SAFETY",
+            "OUROBOROS_MODEL_HEAVY",
+            "OUROBOROS_MODEL_VISION",
+            "OUROBOROS_MODEL_CONSCIOUSNESS",
+            "OUROBOROS_MODEL_FALLBACKS",
+        ):
+            val = str(ob_settings.get(field) or "")
+            self.assertNotIn("openai/gpt-5.3-codex", val)
+            self.assertNotIn("google/gemini-2.5-flash", val)
+
+    def test_v1_settings_migration(self) -> None:
+        install_txt = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        start_marker = "# --- BEGIN OUROBOROS SETTINGS MIGRATION ---"
+        end_marker = "# --- END OUROBOROS SETTINGS MIGRATION ---"
+        start_idx = install_txt.index(start_marker)
+        end_idx = install_txt.index(end_marker) + len(end_marker)
+        migration_script = install_txt[start_idx:end_idx]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target_path = pathlib.Path(tmpdir) / "settings.json"
+            target_path.write_text(
+                json.dumps({
+                    "OPENAI_COMPATIBLE_API_KEY": "placeholder-existing-key",
+                    "OUROBOROS_MODEL": "openai-compatible::openai/gpt-5.3-codex",
+                    "OUROBOROS_MODEL_LIGHT": "openai-compatible::google/gemini-2.5-flash",
+                    "OUROBOROS_MODEL_SAFETY": "openai-compatible::openai/gpt-5.3-codex",
+                    "OUROBOROS_MODEL_HEAVY": "openai-compatible::openai/gpt-5.4",
+                    "OUROBOROS_MODEL_VISION": "openai-compatible::google/gemini-2.5-pro",
+                    "OUROBOROS_MODEL_CONSCIOUSNESS": "openai-compatible::google/gemini-2.5-flash",
+                    "OUROBOROS_MODEL_FALLBACKS": ["openai-compatible::openai/gpt-5.2-codex", "openai-compatible::deepseek/deepseek-chat"],
+                    "OUROBOROS_WEBSEARCH_BACKEND": "ddg",
+                    "OUROBOROS_SAFETY_MODE": "guarded",
+                    "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "guarded",
+                    "OUROBOROS_POST_TASK_EVOLUTION": False,
+                }),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["TMPL_OUROBOROS"] = str(TEMPLATES_DIR / "ouroboros-settings.example.json")
+            env["TARGET_SETTINGS"] = str(target_path)
+            env["API_KEY"] = ""
+            env["DEFAULT_MODEL"] = "deepseek/deepseek-v4.1-flash"
+            res = subprocess.run(["python3", "-c", migration_script], capture_output=True, text=True, env=env, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("Repaired legacy/invalid v1 settings:", res.stdout)
+            self.assertIn("pkill", res.stdout)
+
+            migrated = json.loads(target_path.read_text(encoding="utf-8"))
+            self.assertEqual(migrated["OPENAI_COMPATIBLE_API_KEY"], "placeholder-existing-key")
+            self.assertEqual(migrated["OUROBOROS_MODEL"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(migrated["OUROBOROS_MODEL_LIGHT"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(migrated["OUROBOROS_MODEL_SAFETY"], "openai-compatible::deepseek/deepseek-v4.1-flash")
+            self.assertEqual(migrated["OUROBOROS_MODEL_HEAVY"], "")
+            self.assertEqual(migrated["OUROBOROS_MODEL_VISION"], "")
+            self.assertEqual(migrated["OUROBOROS_MODEL_CONSCIOUSNESS"], "")
+            self.assertEqual(migrated["OUROBOROS_MODEL_FALLBACKS"], "")
+            self.assertEqual(migrated["OUROBOROS_SAFETY_MODE"], "light")
+            self.assertEqual(migrated["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"], "light")
+            self.assertEqual(migrated["OUROBOROS_WEBSEARCH_BACKEND"], "ddgs")
+            self.assertEqual(migrated["OUROBOROS_POST_TASK_EVOLUTION"], "false")
+            self.assertEqual(migrated["OUROBOROS_RUNTIME_MODE"], "advanced")
+
 
 class _MockOuroborosState:
     def __init__(self) -> None:
-        self.settings: Dict[str, Any] = {"OUROBOROS_MODEL": "openai-compatible::openai/gpt-5.3-codex"}
+        self.settings: Dict[str, Any] = {"OUROBOROS_MODEL": "openai-compatible::deepseek/deepseek-v4.1-flash"}
         self.tasks: List[Dict[str, Any]] = []
         self.settings_updates: List[Dict[str, Any]] = []
 
@@ -83,8 +154,8 @@ def _make_mock_ouroboros_handler(state: _MockOuroborosState):
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/api/boot":
-                self._send_json(200, {"dialogue_ready": True, "tasks_ready": True})
+            if self.path == "/api/health":
+                self._send_json(200, {"boot": {"phase": "ready", "tasks_ready": True}})
                 return
             if self.path == "/api/settings":
                 self._send_json(200, state.settings)
@@ -116,10 +187,25 @@ def _make_mock_ouroboros_handler(state: _MockOuroborosState):
                 return
             if self.path.endswith("/events"):
                 events = [
-                    {"id": "e1", "type": "thought", "data": {"text": "Planning mock step"}},
-                    {"id": "e2", "type": "tool_start", "data": {"call_id": "c1", "tool_name": "read_file", "arguments": {"path": "README.md"}}},
-                    {"id": "e3", "type": "tool_end", "data": {"call_id": "c1", "tool_name": "read_file", "is_error": False}},
-                    {"id": "e4", "type": "task_result", "data": {"status": "completed", "result": f"Mock completed for task {len(state.tasks)}"}},
+                    {"event_id": "ev-1", "type": "progress", "data": {"content": "Planning mock step"}},
+                    {
+                        "event_id": "ev-2",
+                        "type": "tool_call_started",
+                        "data": {"invocation_id": "inv-1", "tool": "read_file", "args": {"path": "README.md"}},
+                    },
+                    {
+                        "event_id": "ev-3",
+                        "type": "tool_call",
+                        "data": {
+                            "invocation_id": "inv-1",
+                            "tool": "read_file",
+                            "args": {"path": "README.md"},
+                            "is_error": False,
+                            "status": "ok",
+                            "result_preview": "ok-preview",
+                        },
+                    },
+                    {"event_id": "ev-4", "type": "task_result", "data": {"status": "completed", "result": f"Mock completed for task {len(state.tasks)}"}},
                 ]
                 sse_bytes = "".join(f"data: {json.dumps(ev)}\n\n" for ev in events).encode("utf-8")
                 self.send_response(200)
@@ -147,7 +233,7 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
         (self.data_dir / "settings.json").write_text(
             json.dumps({
                 "OPENAI_COMPATIBLE_API_KEY": "placeholder-test-key",
-                "OUROBOROS_MODEL": "openai-compatible::openai/gpt-5.3-codex",
+                "OUROBOROS_MODEL": "openai-compatible::deepseek/deepseek-v4.1-flash",
             }),
             encoding="utf-8",
         )
@@ -159,9 +245,9 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 "models": [
                     {"id": "anthropic/claude-opus-4-1", "name": "Claude Opus", "owned_by": "anthropic"},
                     {"id": "claude-sonnet-4", "name": "Claude Sonnet", "owned_by": "anthropic"},
-                    {"id": "google/gemini-2.5-pro", "name": "Gemini 2.5 Pro", "owned_by": "google"},
-                    {"id": "openai/gpt-5.3-codex", "name": "GPT-5.3 Codex", "owned_by": "openai"},
-                    {"id": "deepseek/deepseek-chat", "name": "DeepSeek Chat", "owned_by": "deepseek"},
+                    {"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "owned_by": "deepseek"},
+                    {"id": "deepseek/deepseek-v4-pro", "name": "DeepSeek V4 Pro", "owned_by": "deepseek"},
+                    {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra", "owned_by": "openai"},
                 ],
             }),
             encoding="utf-8",
@@ -224,9 +310,9 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
             result = sess_resp["result"]
             session_id = result["sessionId"]
             model_ids = [m["modelId"] for m in result["models"]["availableModels"]]
-            self.assertEqual(result["models"]["currentModelId"], "openai/gpt-5.3-codex")
-            self.assertIn("google/gemini-2.5-pro", model_ids)
-            self.assertIn("deepseek/deepseek-chat", model_ids)
+            self.assertEqual(result["models"]["currentModelId"], "deepseek/deepseek-v4.1-flash")
+            self.assertIn("deepseek/deepseek-v4-pro", model_ids)
+            self.assertIn("gpt-6.3-astra", model_ids)
             self.assertNotIn("anthropic/claude-opus-4-1", model_ids)
             self.assertNotIn("claude-sonnet-4", model_ids)
 
@@ -239,9 +325,9 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 proc,
                 5,
                 "session/set_config_option",
-                {"sessionId": session_id, "configId": "model", "value": "google/gemini-2.5-pro"},
+                {"sessionId": session_id, "configId": "model", "value": "deepseek/deepseek-v4-pro"},
             )
-            self.assertEqual(opt1["result"]["configOptions"][0]["currentValue"], "google/gemini-2.5-pro")
+            self.assertEqual(opt1["result"]["configOptions"][0]["currentValue"], "deepseek/deepseek-v4-pro")
 
             opt2, _ = self._rpc(
                 proc,
@@ -259,12 +345,19 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": "Inspect README"}]},
             )
             self.assertEqual(prompt_resp["result"]["stopReason"], "end_turn")
-            self.assertEqual(self.mock_state.settings["OUROBOROS_MODEL"], "openai-compatible::google/gemini-2.5-pro")
+            self.assertEqual(self.mock_state.settings["OUROBOROS_MODEL"], "openai-compatible::deepseek/deepseek-v4-pro")
             self.assertEqual(self.mock_state.tasks[0]["reasoning_effort"], "high")
-            update_types = [n["params"]["update"]["sessionUpdate"] for n in notes]
+            updates = [n["params"]["update"] for n in notes]
+            update_types = [u["sessionUpdate"] for u in updates]
             self.assertIn("agent_thought_chunk", update_types)
             self.assertIn("tool_call", update_types)
             self.assertIn("tool_call_update", update_types)
+            tool_start_upd = next(u for u in updates if u["sessionUpdate"] == "tool_call")
+            self.assertEqual(tool_start_upd["kind"], "read")
+            self.assertEqual(tool_start_upd["rawInput"], {"path": "README.md"})
+            tool_done_upd = next(u for u in updates if u["sessionUpdate"] == "tool_call_update")
+            self.assertEqual(tool_done_upd["status"], "completed")
+            self.assertEqual(tool_done_upd["rawOutput"], "ok-preview")
             self.assertEqual(update_types[-1], "agent_message_chunk")
             self.assertIn("Mock completed for task 1", notes[-1]["params"]["update"]["content"]["text"])
 

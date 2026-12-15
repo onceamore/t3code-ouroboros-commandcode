@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_ROOT="${OUROBOROS_APP_ROOT:-$HOME/Ouroboros}"
 T3_SETTINGS_PATH="${T3_SETTINGS_PATH:-$HOME/.t3/userdata/settings.json}"
 COMMAND_CODE_API_KEY="${COMMAND_CODE_API_KEY:-}"
-DEFAULT_MODEL="openai/gpt-5.3-codex"
+DEFAULT_MODEL="deepseek/deepseek-v4.1-flash"
 QUOTA_PORT="${COMMANDCODE_QUOTA_PORT:-8768}"
 SKIP_SERVICE=0
 SKIP_T3_PATCH=0
@@ -23,7 +23,7 @@ Options:
   --app-root PATH       Install root directory (default: $HOME/Ouroboros)
   --t3-settings PATH    Path to T3 Code settings.json (default: $HOME/.t3/userdata/settings.json)
   --api-key KEY         Command Code API key (or set COMMAND_CODE_API_KEY env var)
-  --model MODEL         Default Command Code model id (default: openai/gpt-5.3-codex)
+  --model MODEL         Default Command Code model id (default: deepseek/deepseek-v4.1-flash)
   --quota-port PORT     Loopback port for commandcode-quota-server (default: 8768)
   --skip-service        Skip LaunchAgent / systemd user service installation
   --skip-t3-patch       Skip patching T3 Code settings.json
@@ -167,20 +167,71 @@ TARGET_SETTINGS="$SETTINGS_FILE" \
 API_KEY="$COMMAND_CODE_API_KEY" \
 DEFAULT_MODEL="$DEFAULT_MODEL" \
 python3 - <<'PY'
+# --- BEGIN OUROBOROS SETTINGS MIGRATION ---
 import json
 import os
 import pathlib
 
+BROKEN_MODELS = {
+    "openai-compatible::openai/gpt-5.3-codex",
+    "openai-compatible::google/gemini-2.5-flash",
+    "openai-compatible::openai/gpt-5.4",
+    "openai-compatible::google/gemini-2.5-pro",
+    "openai-compatible::openai/gpt-5.2-codex",
+    "openai-compatible::deepseek/deepseek-chat",
+}
+SAFE_DEFAULT_MODEL = "openai-compatible::deepseek/deepseek-v4.1-flash"
+
 tmpl_path = pathlib.Path(os.environ["TMPL_OUROBOROS"])
 target_path = pathlib.Path(os.environ["TARGET_SETTINGS"])
 api_key = os.environ.get("API_KEY", "").strip()
-default_model = os.environ.get("DEFAULT_MODEL", "openai/gpt-5.3-codex").strip()
+default_model = os.environ.get("DEFAULT_MODEL", "deepseek/deepseek-v4.1-flash").strip()
 
 if target_path.exists():
     data = json.loads(target_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise SystemExit(f"Expected JSON object in {target_path}")
+    repaired = []
+
+    for slot in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_SAFETY"):
+        if str(data.get(slot) or "").strip() in BROKEN_MODELS:
+            data[slot] = SAFE_DEFAULT_MODEL
+            repaired.append(slot)
+
+    for slot in ("OUROBOROS_MODEL_HEAVY", "OUROBOROS_MODEL_VISION", "OUROBOROS_MODEL_CONSCIOUSNESS"):
+        if str(data.get(slot) or "").strip() in BROKEN_MODELS:
+            data[slot] = ""
+            repaired.append(slot)
+
+    fallbacks = data.get("OUROBOROS_MODEL_FALLBACKS")
+    if isinstance(fallbacks, list) or any(m in str(fallbacks or "") for m in BROKEN_MODELS):
+        data["OUROBOROS_MODEL_FALLBACKS"] = ""
+        repaired.append("OUROBOROS_MODEL_FALLBACKS")
+
+    for safety_key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"):
+        if str(data.get(safety_key) or "").strip().lower() == "guarded":
+            data[safety_key] = "light"
+            repaired.append(safety_key)
+
+    if str(data.get("OUROBOROS_WEBSEARCH_BACKEND") or "").strip().lower() == "ddg":
+        data["OUROBOROS_WEBSEARCH_BACKEND"] = "ddgs"
+        repaired.append("OUROBOROS_WEBSEARCH_BACKEND")
+
+    if isinstance(data.get("OUROBOROS_POST_TASK_EVOLUTION"), bool):
+        data["OUROBOROS_POST_TASK_EVOLUTION"] = "true" if data["OUROBOROS_POST_TASK_EVOLUTION"] else "false"
+        repaired.append("OUROBOROS_POST_TASK_EVOLUTION")
+
+    if not str(data.get("OUROBOROS_RUNTIME_MODE") or "").strip():
+        data["OUROBOROS_RUNTIME_MODE"] = "advanced"
+        repaired.append("OUROBOROS_RUNTIME_MODE")
+
     if api_key:
         data["OPENAI_COMPATIBLE_API_KEY"] = api_key
     print(f"Updated existing settings at {target_path}")
+    if repaired:
+        print("Repaired legacy/invalid v1 settings:", ", ".join(repaired))
+        print("Notice: Restart any running Ouroboros server so updated disk-authored safety/model settings take effect:")
+        print('  pkill -f "ouroboros\\.cli server" || true')
 else:
     data = json.loads(tmpl_path.read_text(encoding="utf-8"))
     if default_model:
@@ -195,6 +246,7 @@ target_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", en
 os.chmod(target_path, 0o600)
 if data.get("OPENAI_COMPATIBLE_API_KEY") in ("", "YOUR_COMMAND_CODE_API_KEY"):
     print("Reminder: set OPENAI_COMPATIBLE_API_KEY in", target_path)
+# --- END OUROBOROS SETTINGS MIGRATION ---
 PY
 
 if [[ "$SKIP_SERVICE" -eq 0 ]]; then
