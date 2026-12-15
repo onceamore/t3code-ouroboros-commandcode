@@ -295,6 +295,15 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
                 return msg, notifications
             notifications.append(msg)
 
+    def _stop_acp(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+        proc.wait(timeout=5)
+
     def test_acp_lifecycle_filtering_and_prompt_streaming(self) -> None:
         proc = self._spawn_acp()
         try:
@@ -302,6 +311,9 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
             self.assertEqual(init_resp["result"]["protocolVersion"], 1)
             self.assertEqual(init_resp["result"]["agentInfo"]["name"], "ouroboros")
             self.assertEqual(init_resp["result"]["agentInfo"]["version"], "7.13.3")
+            capabilities = init_resp["result"]["agentCapabilities"]
+            self.assertIs(capabilities["loadSession"], True)
+            self.assertEqual(capabilities["sessionCapabilities"], {"resume": {}})
 
             auth_resp, _ = self._rpc(proc, 2, "authenticate", {})
             self.assertEqual(auth_resp["result"], {})
@@ -375,13 +387,138 @@ class AcpBridgeIntegrationTest(unittest.TestCase):
             unknown_resp, _ = self._rpc(proc, 9, "nonexistent/method", {})
             self.assertEqual(unknown_resp["error"]["code"], -32601)
         finally:
-            if proc.stdin:
-                proc.stdin.close()
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
-            proc.wait(timeout=5)
+            self._stop_acp(proc)
+
+    def test_acp_session_load_and_resume_preserve_state_across_restarts(self) -> None:
+        cwd = str(self.tmpdir.name)
+
+        proc1 = self._spawn_acp()
+        init_resp, _ = self._rpc(proc1, 1, "initialize", {"protocolVersion": 1})
+        self.assertIs(init_resp["result"]["agentCapabilities"]["loadSession"], True)
+        sess_resp, _ = self._rpc(proc1, 2, "session/new", {"cwd": cwd})
+        session_id = sess_resp["result"]["sessionId"]
+        opt_model, _ = self._rpc(
+            proc1,
+            3,
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": "model", "value": "deepseek/deepseek-v4-pro"},
+        )
+        self.assertEqual(opt_model["result"]["configOptions"][0]["currentValue"], "deepseek/deepseek-v4-pro")
+        opt_effort, _ = self._rpc(
+            proc1,
+            4,
+            "session/set_config_option",
+            {"sessionId": session_id, "configId": "reasoning_effort", "value": "high"},
+        )
+        self.assertEqual(opt_effort["result"]["configOptions"][1]["currentValue"], "high")
+        prompt_resp, _ = self._rpc(
+            proc1,
+            5,
+            "session/prompt",
+            {"sessionId": session_id, "prompt": [{"type": "text", "text": "First question"}]},
+        )
+        self.assertEqual(prompt_resp["result"]["stopReason"], "end_turn")
+        self._stop_acp(proc1)
+
+        state_file = self.data_dir / "state" / "acp_sessions" / f"{session_id}.json"
+        self.assertTrue(state_file.exists(), msg=f"missing persisted session record {state_file}")
+
+        # A fresh bridge process (as after T3 Code restarts) must load the stored session.
+        proc2 = self._spawn_acp()
+        try:
+            self._rpc(proc2, 1, "initialize", {"protocolVersion": 1})
+            load_resp, _ = self._rpc(
+                proc2,
+                2,
+                "session/load",
+                {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+            )
+            self.assertNotIn("error", load_resp)
+            options = load_resp["result"]["configOptions"]
+            self.assertEqual(options[0]["currentValue"], "deepseek/deepseek-v4-pro")
+            self.assertEqual(options[1]["currentValue"], "high")
+            self.assertEqual(load_resp["result"]["models"]["currentModelId"], "deepseek/deepseek-v4-pro")
+
+            prompt_resp2, _ = self._rpc(
+                proc2,
+                3,
+                "session/prompt",
+                {"sessionId": session_id, "prompt": [{"type": "text", "text": "Second question"}]},
+            )
+            self.assertEqual(prompt_resp2["result"]["stopReason"], "end_turn")
+            task2 = self.mock_state.tasks[1]
+            self.assertEqual(task2["reasoning_effort"], "high")
+            self.assertIn("First question", task2["description"])
+            self.assertIn("Mock completed for task 1", task2["description"])
+            self.assertIn("Second question", task2["description"])
+        finally:
+            self._stop_acp(proc2)
+
+        proc3 = self._spawn_acp()
+        try:
+            self._rpc(proc3, 1, "initialize", {"protocolVersion": 1})
+            resume_resp, _ = self._rpc(
+                proc3,
+                2,
+                "session/resume",
+                {"sessionId": session_id, "cwd": cwd, "mcpServers": []},
+            )
+            self.assertNotIn("error", resume_resp)
+            options = resume_resp["result"]["configOptions"]
+            self.assertEqual(options[0]["currentValue"], "deepseek/deepseek-v4-pro")
+            prompt_resp3, _ = self._rpc(
+                proc3,
+                3,
+                "session/prompt",
+                {"sessionId": session_id, "prompt": [{"type": "text", "text": "Third question"}]},
+            )
+            self.assertEqual(prompt_resp3["result"]["stopReason"], "end_turn")
+            task3 = self.mock_state.tasks[2]
+            self.assertIn("Second question", task3["description"])
+            self.assertIn("Third question", task3["description"])
+        finally:
+            self._stop_acp(proc3)
+
+    def test_acp_session_load_unknown_id_and_validation(self) -> None:
+        cwd = str(self.tmpdir.name)
+        proc = self._spawn_acp()
+        try:
+            self._rpc(proc, 1, "initialize", {"protocolVersion": 1})
+
+            missing_load, _ = self._rpc(proc, 2, "session/load", {"cwd": cwd})
+            self.assertEqual(missing_load["error"]["code"], -32602)
+            missing_resume, _ = self._rpc(proc, 3, "session/resume", {})
+            self.assertEqual(missing_resume["error"]["code"], -32602)
+
+            # T3 Code resumes a session id minted by an earlier bridge process whose
+            # state file is missing: the bridge must still accept it and be usable.
+            legacy_id = "ee7fb14e-6137-4a3e-b441-f94acb162f5f"
+            load_resp, _ = self._rpc(proc, 4, "session/load", {"sessionId": legacy_id, "cwd": cwd})
+            self.assertNotIn("error", load_resp)
+            self.assertEqual(load_resp["result"]["models"]["currentModelId"], "deepseek/deepseek-v4.1-flash")
+            state_file = self.data_dir / "state" / "acp_sessions" / f"{legacy_id}.json"
+            self.assertTrue(state_file.exists())
+
+            prompt_resp, _ = self._rpc(
+                proc,
+                5,
+                "session/prompt",
+                {"sessionId": legacy_id, "prompt": [{"type": "text", "text": "Resumed prompt"}]},
+            )
+            self.assertEqual(prompt_resp["result"]["stopReason"], "end_turn")
+            self.assertEqual(self.mock_state.tasks[0]["description"], "Resumed prompt")
+
+            close_resp, _ = self._rpc(proc, 6, "session/close", {"sessionId": legacy_id})
+            self.assertEqual(close_resp["result"], {})
+            after_close, _ = self._rpc(
+                proc,
+                7,
+                "session/prompt",
+                {"sessionId": legacy_id, "prompt": [{"type": "text", "text": "After close"}]},
+            )
+            self.assertEqual(after_close["error"]["code"], -32602)
+        finally:
+            self._stop_acp(proc)
 
 
 class QuotaServerTest(unittest.TestCase):

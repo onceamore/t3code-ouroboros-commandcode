@@ -22,7 +22,8 @@ T3 Code
 
 1. **Ouroboros ↔ T3 Code (`bin/ouroboros-acp`)**
    - Ouroboros exposes an HTTP + SSE task API (`/api/tasks`, `/api/tasks/{id}/events`), whereas T3 Code orchestrates external coding agents over **ACP v1 stdio**.
-   - `ouroboros-acp` translates ACP methods (`initialize`, `authenticate`, `session/new`, `session/set_model`, `session/set_config_option`, `session/prompt`, `session/cancel`) directly into Ouroboros tasks and streams tool/progress events back over stdio.
+   - `ouroboros-acp` translates ACP methods (`initialize`, `authenticate`, `session/new`, `session/load`, `session/resume`, `session/close`, `session/set_model`, `session/set_config_option`, `session/prompt`, `session/cancel`) directly into Ouroboros tasks and streams tool/progress events back over stdio.
+   - Session state (cwd, selected model/effort, recent conversation history) is persisted per ACP session under `$OUROBOROS_DATA_DIR/state/acp_sessions/<sessionId>.json`, so reopening a T3 Code thread after a bridge/T3 restart resumes the same session through `session/load` (or `session/resume`) instead of failing with `ACP agent does not advertise session/load or session/resume support`.
    - It waits for `boot.tasks_ready` (not just `dialogue_ready`), retries transient `HTTP 503` boot windows, and serializes `OUROBOROS_MODEL` switches with `fcntl.flock` so concurrent prompts never stomp each other's model selection.
    - It automatically excludes `anthropic/*` and `claude-*` model IDs returned by `/provider/v1/models`, because Command Code's `/provider/v1/chat/completions` endpoint rejects Anthropic Messages-only models while Ouroboros's `anthropic` driver targets `api.anthropic.com` directly.
 2. **Command Code Limits ↔ T3 Code (`bin/commandcode-quota-server`)**
@@ -104,6 +105,8 @@ All scripts honor environment overrides without requiring code edits:
     pkill -f "ouroboros\.cli server" || true
     ```
     (`ouroboros-acp` automatically spawns a fresh daemon on the next prompt.)
+- **`Failed to open acpRegistry provider session ...` / `ACP agent does not advertise session/load or session/resume support`:**
+  - The installed `ouroboros-acp` is older than the bridge that implements session resume. Update the repo (`git pull`), re-run `./install.sh --skip-service --skip-t3-patch`, and reopen the thread. Persisted session files live in `$OUROBOROS_DATA_DIR/state/acp_sessions/`.
 
 ## Running Offline Tests
 
