@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""Local ACP v1 stdio bridge for razzant/ouroboros backed by Command Code."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
+
+APP_ROOT = pathlib.Path(os.environ.setdefault("OUROBOROS_APP_ROOT", str(pathlib.Path.home() / "Ouroboros")))
+REPO_DIR = pathlib.Path(os.environ.setdefault("OUROBOROS_REPO_DIR", str(APP_ROOT / "repo")))
+DATA_DIR = pathlib.Path(os.environ.setdefault("OUROBOROS_DATA_DIR", str(APP_ROOT / "data")))
+
+VENV_PYTHON = APP_ROOT / ".venv" / "bin" / "python"
+STATE_DIR = DATA_DIR / "state"
+LOGS_DIR = DATA_DIR / "logs"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+MODELS_CACHE_PATH = STATE_DIR / "commandcode_models_cache.json"
+SUBMIT_LOCK_PATH = STATE_DIR / "acp_submit.lock"
+DAEMON_LOG_PATH = LOGS_DIR / "server_daemon.log"
+BRIDGE_LOG_PATH = LOGS_DIR / "acp_bridge.log"
+
+COMMANDCODE_MODELS_URL = "https://api.commandcode.ai/provider/v1/models"
+MODELS_CACHE_TTL_SEC = 900
+DEFAULT_HOST = os.environ.get("OUROBOROS_HOST", "127.0.0.1")
+DEFAULT_PORT = int(os.environ.get("OUROBOROS_PORT", "8765"))
+SERVER_BOOT_TIMEOUT_SEC = 120.0
+
+EFFORT_OPTIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("low", "Low", "Fast responses with minimal reasoning"),
+    ("medium", "Medium", "Balanced reasoning and speed"),
+    ("high", "High", "Deeper reasoning for complex edits"),
+    ("xhigh", "Extra High", "Maximum reasoning effort"),
+)
+
+_PRIORITY_MODELS: Tuple[str, ...] = (
+    "openai/gpt-5.3-codex",
+    "openai/gpt-5.2-codex",
+    "openai/gpt-5.4",
+    "openai/gpt-5.1-codex",
+    "google/gemini-2.5-pro",
+    "google/gemini-3.1-pro-preview",
+    "deepseek/deepseek-chat",
+    "deepseek/deepseek-reasoner",
+    "qwen/qwen3-coder",
+    "moonshotai/kimi-k2.5",
+    "zai/glm-4.7",
+)
+
+log = logging.getLogger("ouroboros-acp")
+log.addHandler(logging.NullHandler())
+
+_STDOUT_LOCK = threading.Lock()
+_SESSIONS_LOCK = threading.Lock()
+_SERVER_START_LOCK = threading.Lock()
+_SESSIONS: Dict[str, "SessionState"] = {}
+
+
+def _configure_runtime() -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        filename=str(BRIDGE_LOG_PATH),
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+
+
+class SessionState:
+    def __init__(self, session_id: str, cwd: str, model_id: str, effort: str = "medium") -> None:
+        self.session_id = session_id
+        self.cwd = cwd
+        self.model_id = model_id
+        self.effort = effort
+        self.lock = threading.Lock()
+        self.prompt_running = False
+        self.cancel_requested = False
+        self.active_task_id: Optional[str] = None
+        self.history: List[Tuple[str, str]] = []
+
+
+def _send_json(payload: Dict[str, Any]) -> None:
+    line = json.dumps(payload, ensure_ascii=False)
+    with _STDOUT_LOCK:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+
+
+def _reply(req_id: Any, result: Any) -> None:
+    _send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+
+def _reply_error(req_id: Any, code: int, message: str, data: Any = None) -> None:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    _send_json({"jsonrpc": "2.0", "id": req_id, "error": err})
+
+
+def _notify_update(session_id: str, update: Dict[str, Any]) -> None:
+    _send_json({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+
+
+def _repo_version() -> str:
+    try:
+        v = (REPO_DIR / "VERSION").read_text(encoding="utf-8").strip()
+        return v or "7.13.3"
+    except OSError:
+        return "7.13.3"
+
+
+def _read_settings() -> Dict[str, Any]:
+    try:
+        raw = SETTINGS_PATH.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _is_anthropic_model(model_id: str) -> bool:
+    lower = model_id.strip().lower()
+    return lower.startswith(("anthropic/", "claude-"))
+
+
+def _strip_provider_prefix(model_ref: str) -> str:
+    val = model_ref.strip()
+    if "::" in val:
+        return val.split("::", 1)[1].strip()
+    return val
+
+
+def _normalize_model_entry(raw: Any) -> Optional[Dict[str, str]]:
+    if isinstance(raw, str):
+        mid = raw.strip()
+        if not mid or _is_anthropic_model(mid):
+            return None
+        return {"modelId": mid, "name": mid, "description": "Command Code model"}
+    if not isinstance(raw, dict):
+        return None
+    mid = str(raw.get("modelId") or raw.get("id") or "").strip()
+    if not mid or _is_anthropic_model(mid):
+        return None
+    name = str(raw.get("name") or mid).strip() or mid
+    desc = str(raw.get("description") or "").strip()
+    if not desc:
+        owned = str(raw.get("owned_by") or "").strip()
+        desc = f"Command Code ({owned})" if owned else "Command Code model"
+    return {"modelId": mid, "name": name, "description": desc}
+
+
+def _read_models_cache() -> Tuple[float, List[Dict[str, str]]]:
+    try:
+        raw = json.loads(MODELS_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0, []
+    if not isinstance(raw, dict):
+        return 0.0, []
+    try:
+        fetched_at = float(raw.get("fetched_at") or 0.0)
+    except (TypeError, ValueError):
+        fetched_at = 0.0
+    items = raw.get("models")
+    if not isinstance(items, list):
+        return 0.0, []
+    normalized: List[Dict[str, str]] = []
+    for entry in items:
+        item = _normalize_model_entry(entry)
+        if item is not None:
+            normalized.append(item)
+    return fetched_at, normalized
+
+
+def _write_models_cache(models: List[Dict[str, str]]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"fetched_at": time.time(), "models": models}
+        tmp_path = MODELS_CACHE_PATH.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(MODELS_CACHE_PATH)
+    except OSError as exc:
+        log.warning("Failed writing models cache: %s", exc)
+
+
+def _fetch_commandcode_models(api_key: str) -> List[Dict[str, str]]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "x-cli-environment": "production",
+        "x-command-code-version": "1.96.2",
+        "User-Agent": "command-code/1.96.2",
+    }
+    req = urllib.request.Request(COMMANDCODE_MODELS_URL, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    raw_list = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(raw_list, list):
+        return []
+    models: List[Dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for entry in raw_list:
+        item = _normalize_model_entry(entry)
+        if item is not None and item["modelId"] not in seen_ids:
+            seen_ids.add(item["modelId"])
+            models.append(item)
+    return models
+
+
+def _sort_models(models: List[Dict[str, str]], configured_id: str) -> List[Dict[str, str]]:
+    by_id: Dict[str, Dict[str, str]] = {}
+    for item in models:
+        mid = item["modelId"]
+        if mid not in by_id and not _is_anthropic_model(mid):
+            by_id[mid] = item
+    if configured_id and not _is_anthropic_model(configured_id) and configured_id not in by_id:
+        by_id[configured_id] = {
+            "modelId": configured_id,
+            "name": configured_id,
+            "description": "Configured Command Code model",
+        }
+
+    priority_rank = {mid: idx for idx, mid in enumerate(_PRIORITY_MODELS)}
+
+    def _key(item: Dict[str, str]) -> Tuple[int, int, str]:
+        mid = item["modelId"]
+        if configured_id and mid == configured_id:
+            return (0, 0, mid)
+        if mid in priority_rank:
+            return (1, priority_rank[mid], mid)
+        return (2, 0, mid.lower())
+
+    return sorted(by_id.values(), key=_key)
+
+
+def _load_models() -> Tuple[str, List[Dict[str, str]]]:
+    settings = _read_settings()
+    configured_raw = str(settings.get("OUROBOROS_MODEL") or "").strip()
+    configured_id = _strip_provider_prefix(configured_raw)
+    if _is_anthropic_model(configured_id):
+        configured_id = ""
+
+    api_key = str(settings.get("OPENAI_COMPATIBLE_API_KEY") or "").strip()
+    if not api_key:
+        api_key = os.environ.get("COMMAND_CODE_API_KEY", "").strip()
+
+    fetched_at, cached_models = _read_models_cache()
+    cache_fresh = bool(cached_models) and (time.time() - fetched_at) < MODELS_CACHE_TTL_SEC
+
+    models: List[Dict[str, str]] = []
+    if cache_fresh:
+        models = cached_models
+    elif api_key:
+        try:
+            live = _fetch_commandcode_models(api_key)
+            if live:
+                models = live
+                _write_models_cache(live)
+        except Exception as exc:
+            log.warning("Failed fetching Command Code models: %s", exc)
+            models = cached_models
+    else:
+        models = cached_models
+
+    ordered = _sort_models(models, configured_id)
+    if not ordered:
+        fallback_id = configured_id or "default"
+        ordered = [{
+            "modelId": fallback_id,
+            "name": fallback_id,
+            "description": "Configured Ouroboros default model",
+        }]
+    default_id = configured_id if configured_id else ordered[0]["modelId"]
+    return default_id, ordered
+
+
+def _build_config_options(session: SessionState, models: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    model_opts: List[Dict[str, str]] = []
+    seen: set[str] = set()
+    for item in models:
+        mid = item["modelId"]
+        if mid in seen:
+            continue
+        seen.add(mid)
+        model_opts.append({
+            "value": mid,
+            "name": item["name"],
+            "description": item.get("description", ""),
+        })
+    if session.model_id and session.model_id not in seen:
+        model_opts.insert(0, {
+            "value": session.model_id,
+            "name": session.model_id,
+            "description": "Active session model",
+        })
+
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": session.model_id,
+            "options": model_opts,
+        },
+        {
+            "id": "reasoning_effort",
+            "name": "Reasoning Effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": session.effort,
+            "options": [
+                {"value": code, "name": label, "description": desc}
+                for code, label, desc in EFFORT_OPTIONS
+            ],
+        },
+    ]
+
+
+def _base_url() -> str:
+    explicit = os.environ.get("OUROBOROS_URL", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    port_file = pathlib.Path(os.environ.get("OUROBOROS_PORT_FILE", str(STATE_DIR / "server_port")))
+    try:
+        text = port_file.read_text(encoding="utf-8").strip()
+        port = int(text)
+        if 1 <= port <= 65535:
+            return f"http://{DEFAULT_HOST}:{port}"
+    except (OSError, ValueError):
+        pass
+    return f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"
+
+
+def _http_json(
+    base_url: str,
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    url = base_url.rstrip("/") + path
+    headers = {"Accept": "application/json"}
+    data_bytes: Optional[bytes] = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return {}
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {"data": parsed}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} on {method} {path}: {detail or exc.reason}") from exc
+
+
+def _is_server_tasks_ready(base_url: str) -> Tuple[bool, bool]:
+    """Return (reachable, tasks_ready)."""
+    try:
+        boot = _http_json(base_url, "GET", "/api/boot", timeout=3.0)
+        if "tasks_ready" in boot:
+            return True, bool(boot.get("tasks_ready"))
+        return True, True
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc):
+            try:
+                _http_json(base_url, "GET", "/api/health", timeout=3.0)
+                return True, True
+            except Exception:
+                return False, False
+        return False, False
+    except Exception:
+        return False, False
+
+
+def _ensure_server() -> str:
+    base_url = _base_url()
+    reachable, ready = _is_server_tasks_ready(base_url)
+    if reachable and ready:
+        return base_url
+
+    with _SERVER_START_LOCK:
+        base_url = _base_url()
+        reachable, ready = _is_server_tasks_ready(base_url)
+        if reachable and ready:
+            return base_url
+
+        if not reachable:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            py_bin = str(VENV_PYTHON) if VENV_PYTHON.exists() else sys.executable
+            env = os.environ.copy()
+            env["OUROBOROS_APP_ROOT"] = str(APP_ROOT)
+            env["OUROBOROS_REPO_DIR"] = str(REPO_DIR)
+            env["OUROBOROS_DATA_DIR"] = str(DATA_DIR)
+            log_handle = open(DAEMON_LOG_PATH, "a", encoding="utf-8")
+            try:
+                subprocess.Popen(
+                    [py_bin, "-m", "ouroboros.cli", "server"],
+                    cwd=str(REPO_DIR) if REPO_DIR.exists() else None,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=log_handle,
+                    start_new_session=True,
+                )
+            finally:
+                log_handle.close()
+
+        deadline = time.monotonic() + SERVER_BOOT_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            base_url = _base_url()
+            reachable, ready = _is_server_tasks_ready(base_url)
+            if reachable and ready:
+                return base_url
+            time.sleep(1.0)
+
+        raise RuntimeError(f"Ouroboros server did not become ready within {int(SERVER_BOOT_TIMEOUT_SEC)}s")
+
+
+def _extract_prompt_text(prompt_blocks: Any) -> str:
+    if isinstance(prompt_blocks, str):
+        return prompt_blocks.strip()
+    if not isinstance(prompt_blocks, list):
+        return ""
+    parts: List[str] = []
+    for block in prompt_blocks:
+        if isinstance(block, str):
+            text = block.strip()
+            if text:
+                parts.append(text)
+            continue
+        if not isinstance(block, dict):
+            continue
+        btype = str(block.get("type") or "")
+        if btype == "text":
+            text = str(block.get("text") or "").strip()
+            if text:
+                parts.append(text)
+        elif btype == "resource":
+            res = block.get("resource") if isinstance(block.get("resource"), dict) else {}
+            uri = str(res.get("uri") or "").strip()
+            text = str(res.get("text") or "").strip()
+            if text:
+                header = f"[Embedded resource: {uri}]" if uri else "[Embedded resource]"
+                parts.append(f"{header}\n{text}")
+        elif btype == "resource_link":
+            uri = str(block.get("uri") or "").strip()
+            name = str(block.get("name") or uri).strip()
+            if name:
+                parts.append(f"[Resource: {name} ({uri})]" if uri and name != uri else f"[Resource: {name}]")
+    return "\n\n".join(parts).strip()
+
+
+def _with_history(history: List[Tuple[str, str]], raw_prompt: str) -> str:
+    if not history:
+        return raw_prompt
+    recent = history[-10:]
+    lines = ["Conversation history in this ACP session:"]
+    for role, content in recent:
+        trimmed = content.strip()
+        if len(trimmed) > 3000:
+            trimmed = trimmed[:3000] + "\n...[truncated]"
+        prefix = "User" if role == "user" else "Assistant"
+        lines.append(f"{prefix}: {trimmed}")
+    lines.append("")
+    lines.append(f"Current user request:\n{raw_prompt}")
+    return "\n".join(lines)
+
+
+def _tool_title(tool_name: str, args: Any) -> str:
+    if isinstance(args, dict):
+        for key in ("path", "file_path", "relpath", "cmd", "command", "query", "pattern"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                short = val.strip().replace("\n", " ")[:80]
+                return f"{tool_name}: {short}"
+    return tool_name
+
+
+def _is_terminal_result(result: Dict[str, Any]) -> bool:
+    status = str(result.get("status") or "").lower()
+    if status not in {"completed", "failed", "cancelled", "rejected_duplicate"}:
+        return False
+    bundle = result.get("artifact_bundle") if isinstance(result.get("artifact_bundle"), dict) else {}
+    artifact_status = str(bundle.get("status") or result.get("artifact_status") or "").lower()
+    return artifact_status not in {"pending", "finalizing"}
+
+
+def _stream_sse_events(base_url: str, task_id: str, cursor: Optional[dict], wait_param: int) -> List[Dict[str, Any]]:
+    path = f"/api/tasks/{urllib.parse.quote(task_id)}/events"
+    body = json.dumps({"v": 2, "wait": wait_param, "cursor": cursor}).encode("utf-8")
+    req = urllib.request.Request(
+        base_url + path,
+        data=body,
+        headers={"Accept": "text/event-stream", "Content-Type": "application/json"},
+        method="POST",
+    )
+    events: List[Dict[str, Any]] = []
+    with urllib.request.urlopen(req, timeout=float(wait_param + 15)) as resp:
+        data_lines: List[str] = []
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").rstrip("\n")
+            if not line:
+                if data_lines:
+                    payload = "\n".join(data_lines)
+                    data_lines = []
+                    try:
+                        parsed = json.loads(payload)
+                        if isinstance(parsed, dict):
+                            events.append(parsed)
+                    except ValueError:
+                        pass
+                continue
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+    return events
+
+
+def _emit_sse_event(
+    session: SessionState,
+    ev: Dict[str, Any],
+    started_tools: set[str],
+) -> None:
+    etype = str(ev.get("type") or ev.get("event_type") or "")
+    data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
+
+    if etype in {"tool_start", "tool_call"}:
+        call_id = str(data.get("call_id") or data.get("tool_call_id") or data.get("id") or uuid.uuid4().hex[:12])
+        tool_name = str(data.get("tool_name") or data.get("name") or "tool")
+        args = data.get("arguments") or data.get("args") or {}
+        started_tools.add(call_id)
+        _notify_update(
+            session.session_id,
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "title": _tool_title(tool_name, args),
+                "status": "in_progress",
+            },
+        )
+        return
+
+    if etype in {"tool_end", "tool_result"}:
+        call_id = str(data.get("call_id") or data.get("tool_call_id") or data.get("id") or "")
+        if not call_id:
+            return
+        if call_id not in started_tools:
+            tool_name = str(data.get("tool_name") or data.get("name") or "tool")
+            started_tools.add(call_id)
+            _notify_update(
+                session.session_id,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "title": tool_name,
+                    "status": "in_progress",
+                },
+            )
+        is_error = bool(data.get("is_error") or data.get("error"))
+        _notify_update(
+            session.session_id,
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "failed" if is_error else "completed",
+            },
+        )
+        return
+
+    if etype in {"thought", "thinking", "agent_thought_chunk", "llm_thought", "progress"}:
+        text = str(data.get("text") or data.get("message") or data.get("content") or "").strip()
+        if text:
+            _notify_update(
+                session.session_id,
+                {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": text + "\n"},
+                },
+            )
+
+
+def _watch_and_emit(session: SessionState, base_url: str, task_id: str) -> Dict[str, Any]:
+    cursor: Optional[dict] = None
+    seen: OrderedDict[str, None] = OrderedDict()
+    started_tools: set[str] = set()
+    final = False
+    while not final:
+        try:
+            events = _stream_sse_events(base_url, task_id, cursor, 25)
+        except Exception as exc:
+            log.warning("SSE stream error for task %s: %s", task_id, exc)
+            info = _http_json(base_url, "GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=10.0)
+            if isinstance(info, dict) and _is_terminal_result(info):
+                return info
+            time.sleep(0.5)
+            continue
+
+        saw_any = False
+        for ev in events:
+            saw_any = True
+            next_cursor = ev.get("cursor")
+            if isinstance(next_cursor, dict):
+                cursor = next_cursor
+            eid = str(ev.get("id") or ev.get("event_id") or ev.get("seq") or json.dumps(ev, sort_keys=True))
+            if eid in seen:
+                continue
+            seen[eid] = None
+            if len(seen) > 2000:
+                seen.popitem(last=False)
+
+            _emit_sse_event(session, ev, started_tools)
+
+            etype = str(ev.get("type") or ev.get("event_type") or "")
+            data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
+            if etype == "task_result" and _is_terminal_result(data):
+                final = True
+        if not saw_any:
+            info = _http_json(base_url, "GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=10.0)
+            if isinstance(info, dict) and _is_terminal_result(info):
+                return info
+            time.sleep(0.3)
+
+    return _http_json(base_url, "GET", f"/api/tasks/{urllib.parse.quote(task_id)}", timeout=15.0)
+
+
+def _submit_task_locked(session: SessionState, base_url: str, prompt_text: str) -> str:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(SUBMIT_LOCK_PATH, "w", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            target_model = f"openai-compatible::{session.model_id}" if session.model_id != "default" else ""
+            if target_model:
+                current_settings = _http_json(base_url, "GET", "/api/settings", timeout=10.0)
+                if str(current_settings.get("OUROBOROS_MODEL") or "").strip() != target_model:
+                    _http_json(base_url, "POST", "/api/settings", {"OUROBOROS_MODEL": target_model}, timeout=15.0)
+
+            body: Dict[str, Any] = {
+                "description": prompt_text,
+                "workspace_root": session.cwd,
+                "workspace_mode": "external",
+                "memory_mode": "forked",
+                "reasoning_effort": session.effort,
+                "actor_id": "t3-acp",
+                "source": "cli",
+            }
+            created: Optional[Dict[str, Any]] = None
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    created = _http_json(base_url, "POST", "/api/tasks", body, timeout=20.0)
+                    break
+                except RuntimeError as exc:
+                    msg = str(exc).lower()
+                    if "http 503" in msg and ("still starting" in msg or "migrating" in msg) and time.monotonic() < deadline:
+                        time.sleep(1.0)
+                        continue
+                    raise
+            task_id = str((created or {}).get("task_id") or "")
+            if not task_id:
+                raise RuntimeError(f"POST /api/tasks did not return task_id: {created}")
+            return task_id
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _run_prompt(req_id: Any, session: SessionState, params: Dict[str, Any]) -> None:
+    try:
+        raw_prompt = _extract_prompt_text(params.get("prompt"))
+        if not raw_prompt:
+            _reply_error(req_id, -32602, "Prompt text is empty")
+            return
+        with session.lock:
+            session.cancel_requested = False
+            session.active_task_id = None
+            full_prompt = _with_history(session.history, raw_prompt)
+
+        base_url = _ensure_server()
+        if session.cancel_requested:
+            _reply(req_id, {"stopReason": "cancelled"})
+            return
+
+        task_id = _submit_task_locked(session, base_url, full_prompt)
+        with session.lock:
+            session.active_task_id = task_id
+            cancel_now = session.cancel_requested
+
+        if cancel_now:
+            try:
+                _http_json(base_url, "POST", f"/api/tasks/{urllib.parse.quote(task_id)}/cancel", {}, timeout=10.0)
+            except Exception:
+                pass
+
+        result = _watch_and_emit(session, base_url, task_id)
+        status = str(result.get("status") or "").lower()
+        if status == "cancelled" or session.cancel_requested:
+            _reply(req_id, {"stopReason": "cancelled"})
+            return
+
+        if status != "completed":
+            err_msg = str(
+                result.get("error")
+                or result.get("result")
+                or result.get("reason_code")
+                or f"Ouroboros task ended with status={status}"
+            )
+            _notify_update(
+                session.session_id,
+                {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"Error ({status}): {err_msg}"},
+                },
+            )
+            _reply(req_id, {"stopReason": "end_turn"})
+            return
+
+        answer = str(result.get("result") or "").strip() or "(completed with empty response)"
+        with session.lock:
+            session.history.append(("user", raw_prompt))
+            session.history.append(("assistant", answer))
+
+        _notify_update(
+            session.session_id,
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": answer},
+            },
+        )
+        _reply(req_id, {"stopReason": "end_turn"})
+    except Exception as exc:
+        log.exception("session/prompt failed")
+        _reply_error(req_id, -32000, f"Ouroboros prompt failed: {exc}")
+    finally:
+        with session.lock:
+            session.prompt_running = False
+            session.active_task_id = None
+
+
+def _handle_request(msg: Dict[str, Any]) -> None:
+    req_id = msg.get("id")
+    method = str(msg.get("method") or "")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        _reply(
+            req_id,
+            {
+                "protocolVersion": 1,
+                "agentInfo": {
+                    "name": "ouroboros",
+                    "title": "Ouroboros (Command Code)",
+                    "version": _repo_version(),
+                },
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "promptCapabilities": {
+                        "image": False,
+                        "audio": False,
+                        "embeddedContext": True,
+                    },
+                    "mcpCapabilities": {
+                        "http": False,
+                        "sse": False,
+                    },
+                },
+                "authMethods": [],
+            },
+        )
+        return
+
+    if method == "authenticate":
+        if req_id is not None:
+            _reply(req_id, {})
+        return
+
+    if method == "session/new":
+        cwd = str(params.get("cwd") or "").strip() or os.getcwd()
+        default_model, models = _load_models()
+        session_id = uuid.uuid4().hex
+        session = SessionState(session_id=session_id, cwd=cwd, model_id=default_model, effort="medium")
+        with _SESSIONS_LOCK:
+            _SESSIONS[session_id] = session
+        _reply(
+            req_id,
+            {
+                "sessionId": session_id,
+                "models": {
+                    "currentModelId": session.model_id,
+                    "availableModels": models,
+                },
+                "configOptions": _build_config_options(session, models),
+            },
+        )
+        return
+
+    if method == "session/set_model":
+        session_id = str(params.get("sessionId") or "")
+        model_id = str(params.get("modelId") or "").strip()
+        with _SESSIONS_LOCK:
+            session = _SESSIONS.get(session_id)
+        if session is None:
+            _reply_error(req_id, -32602, f"Unknown sessionId: {session_id}")
+            return
+        if not model_id or _is_anthropic_model(model_id):
+            _reply_error(req_id, -32602, f"Unsupported modelId: {model_id}")
+            return
+        with session.lock:
+            session.model_id = model_id
+        _reply(req_id, {})
+        return
+
+    if method == "session/set_config_option":
+        session_id = str(params.get("sessionId") or "")
+        config_id = str(params.get("configId") or "")
+        value = str(params.get("value") or "").strip()
+        with _SESSIONS_LOCK:
+            session = _SESSIONS.get(session_id)
+        if session is None:
+            _reply_error(req_id, -32602, f"Unknown sessionId: {session_id}")
+            return
+        _, models = _load_models()
+        with session.lock:
+            if config_id == "model":
+                if not value or _is_anthropic_model(value):
+                    _reply_error(req_id, -32602, f"Unsupported model value: {value}")
+                    return
+                session.model_id = value
+            elif config_id == "reasoning_effort":
+                valid_efforts = {e[0] for e in EFFORT_OPTIONS}
+                if value not in valid_efforts:
+                    _reply_error(req_id, -32602, f"Unsupported reasoning_effort: {value}")
+                    return
+                session.effort = value
+            else:
+                _reply_error(req_id, -32602, f"Unknown configId: {config_id}")
+                return
+            options = _build_config_options(session, models)
+        _reply(req_id, {"configOptions": options})
+        return
+
+    if method == "session/prompt":
+        session_id = str(params.get("sessionId") or "")
+        with _SESSIONS_LOCK:
+            session = _SESSIONS.get(session_id)
+        if session is None:
+            _reply_error(req_id, -32602, f"Unknown sessionId: {session_id}")
+            return
+        with session.lock:
+            if session.prompt_running:
+                _reply_error(req_id, -32000, "A prompt is already active on this session")
+                return
+            session.prompt_running = True
+        thread = threading.Thread(target=_run_prompt, args=(req_id, session, params), daemon=True)
+        thread.start()
+        return
+
+    if method == "session/cancel":
+        session_id = str(params.get("sessionId") or "")
+        with _SESSIONS_LOCK:
+            session = _SESSIONS.get(session_id)
+        if session is not None:
+            with session.lock:
+                session.cancel_requested = True
+                task_id = session.active_task_id
+            if task_id:
+                def _cancel_bg(tid: str) -> None:
+                    try:
+                        _http_json(_base_url(), "POST", f"/api/tasks/{urllib.parse.quote(tid)}/cancel", {}, timeout=10.0)
+                    except Exception as exc:
+                        log.warning("Failed to cancel task %s: %s", tid, exc)
+                threading.Thread(target=_cancel_bg, args=(task_id,), daemon=True).start()
+        if req_id is not None:
+            _reply(req_id, {})
+        return
+
+    if req_id is not None:
+        _reply_error(req_id, -32601, f"Method not found: {method}")
+
+
+def main() -> int:
+    _configure_runtime()
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError as exc:
+            log.warning("Invalid JSON on stdin: %s", exc)
+            continue
+        if not isinstance(msg, dict):
+            continue
+        try:
+            _handle_request(msg)
+        except Exception as exc:
+            log.exception("Unhandled error dispatching %s", msg.get("method"))
+            if "id" in msg and msg["id"] is not None:
+                _reply_error(msg["id"], -32603, f"Internal error: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

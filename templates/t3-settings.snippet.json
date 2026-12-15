@@ -1,0 +1,23 @@
+{
+  "providerInstances": {
+    "ouroboros": {
+      "driver": "acpRegistry",
+      "displayName": "Ouroboros (Command Code)",
+      "enabled": true,
+      "config": {
+        "source": "local",
+        "commandPath": "/ABS/PATH/TO/Ouroboros/bin/ouroboros-acp",
+        "commandArgs": []
+      }
+    }
+  },
+  "usageLimitSources": {
+    "commandcode": {
+      "kind": "http",
+      "label": "Command Code",
+      "url": "http://127.0.0.1:8768/quota",
+      "managementKey": "",
+      "enabled": true
+    }
+  }
+}

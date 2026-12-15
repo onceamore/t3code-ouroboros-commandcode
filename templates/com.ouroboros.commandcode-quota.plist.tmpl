@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ouroboros.commandcode-quota</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BIN_DIR__/commandcode-quota-server</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OUROBOROS_DATA_DIR</key>
+    <string>__DATA_DIR__</string>
+    <key>COMMANDCODE_QUOTA_HOST</key>
+    <string>127.0.0.1</string>
+    <key>COMMANDCODE_QUOTA_PORT</key>
+    <string>__QUOTA_PORT__</string>
+    <key>T3_PROVIDER_INSTANCE_ID</key>
+    <string>ouroboros</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__DATA_DIR__/logs/quota_server.log</string>
+  <key>StandardErrorPath</key>
+  <string>__DATA_DIR__/logs/quota_server.log</string>
+</dict>
+</plist>

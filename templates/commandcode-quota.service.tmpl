@@ -1,0 +1,16 @@
+[Unit]
+Description=Command Code HTTP Quota Adapter for T3 Code
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=OUROBOROS_DATA_DIR=__DATA_DIR__
+Environment=COMMANDCODE_QUOTA_HOST=127.0.0.1
+Environment=COMMANDCODE_QUOTA_PORT=__QUOTA_PORT__
+Environment=T3_PROVIDER_INSTANCE_ID=ouroboros
+ExecStart=__BIN_DIR__/commandcode-quota-server
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export OUROBOROS_APP_ROOT="${OUROBOROS_APP_ROOT:-$HOME/Ouroboros}"
+export OUROBOROS_REPO_DIR="${OUROBOROS_REPO_DIR:-$OUROBOROS_APP_ROOT/repo}"
+export OUROBOROS_DATA_DIR="${OUROBOROS_DATA_DIR:-$OUROBOROS_APP_ROOT/data}"
+
+exec "$OUROBOROS_APP_ROOT/.venv/bin/python" -m ouroboros.cli "$@"
